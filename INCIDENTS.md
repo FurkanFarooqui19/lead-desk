@@ -7,11 +7,11 @@ Six reported production issues, traced to their root causes at commit `5f0bd3d` 
 ## 1. Late-night leads missing from the morning summary
 
 - **Symptom:** "Leads that come in late at night are missing from the next morning's summary."
-- **How I found it:** Checked `server/lib/digest.js` and ran `digestWindow()` with `TZ=UTC`:
+- **How I found it:** Checked out original commit `5f0bd3d` in a temporary worktree and ran `digestWindow()` with `TZ=UTC`:
   ```bash
-  TZ=UTC node --input-type=module -e "import { digestWindow } from './server/lib/digest.js'; console.log(digestWindow(new Date('2026-05-10T09:00:00+05:30')).start.toISOString())"
+  TZ=UTC node --input-type=module -e "import { digestWindow } from './server/lib/digest.js'; const w = digestWindow(new Date('2026-05-10T09:00:00+05:30')); console.log(JSON.stringify({ ymd: w.ymd, start: w.start.toISOString(), end: w.end.toISOString() }));"
   ```
-  Before the fix, it printed `2026-05-09T00:00:00.000Z` (`05:30 IST`) instead of `2026-05-08T18:30:00.000Z` (`00:00 IST`).
+  Output: `{"ymd":"2026-05-09","start":"2026-05-09T00:00:00.000Z","end":"2026-05-09T18:29:59.999Z"}` — `start` is `05:30 IST` instead of `00:00 IST` (`2026-05-08T18:30:00.000Z`).
 - **Root cause:** `server/lib/digest.js:8` parsed `new Date(`${ymd}T00:00:00`)` with no timezone offset, while line 9 used `+05:30`. The README states *"the API runs on AWS Lambda in the Mumbai region (ap-south-1), so the server clock is in IST"* — **that claim is wrong**: AWS Lambda runs in UTC regardless of region. In UTC, the start boundary moved forward 5.5 hours, dropping leads received between `00:00:00` and `05:29:59 IST`.
 - **Fix:** Added a shared `istDayBounds(date)` helper in `server/lib/digest.js` with explicit `+05:30` offsets on both `start` and `end`, reused by `digestWindow()` and `GET /api/stats`. Preferred over setting `TZ=Asia/Kolkata` in Lambda config because code stays correct in any runtime or test environment.
 - **Test:** `test/regressions.test.js` — `digest includes leads received between 00:00 and 05:30 IST even when server runs in UTC`. Runs in a `TZ=UTC` child process so it reproduces even on an IST laptop. Failed at `5f0bd3d` (`2026-05-09T00:00:00.000Z !== 2026-05-08T18:30:00.000Z`); passes after.
@@ -44,7 +44,11 @@ Six reported production issues, traced to their root causes at commit `5f0bd3d` 
 ## 4. Sales manager can see Accounts leads
 
 - **Symptom:** "A sales manager says she can see leads that belong to the Accounts team."
-- **How I found it:** Inspected `server/lib/access.js` and every lead endpoint in `server/app.js`. Calling `GET /api/leads` as a sales manager returned Accounts leads; calling `GET /api/leads/:id` and `POST /api/leads/:id/notes` directly bypassed scoping for every role.
+- **How I found it:** In a temporary worktree of `5f0bd3d`, seeded a fresh DB (`node server/seed.js` → `Seeded 5 users and 400 leads.`), started `node server/index.js` on port `4199`, and queried as sales manager Ravi Menon (`x-user-id: 2`):
+  ```bash
+  curl -s -H "x-user-id: 2" http://127.0.0.1:4199/api/leads
+  ```
+  It returned all `400` leads (`{"accounts":134,"sales":266}`), including Accounts leads such as `{"id":1,"name":"Aarav Kapoor","team":"accounts"}` and `{"id":4,"name":"Kavya Reddy","team":"accounts"}`. Reading `server/app.js` also showed `GET /api/leads/:id` and `POST /api/leads/:id/notes` never called `leadScope()`.
 - **Root cause:**
   1. `server/lib/access.js:6` returned `{ where: '1 = 1', params: [] }` for both `admin` and `manager`.
   2. `server/app.js:82` (`GET /api/leads/:id`) and `:99` (`POST /api/leads/:id/notes`) looked up leads only by `id` without applying `leadScope(req.user)`.
@@ -57,7 +61,9 @@ Six reported production issues, traced to their root causes at commit `5f0bd3d` 
 ## 5. Notes show up empty after migration 003
 
 - **Symptom:** "After the latest database migration, the notes on every lead show up empty."
-- **How I found it:** Simulated production by applying `001`–`002`, inserting a note, applying `003_notes_content.sql`, and reading `notes.content` from SQLite (`null`). Also checked `npm run seed` on a fresh DB and found seeded notes had `content = NULL`.
+- **How I found it:** In a temporary worktree of `5f0bd3d`, running `migrate(db)` alone on a fresh DB returns `{"total_notes":0,"null_content":0}` (no rows exist yet, so that alone does not show the bug). Both seeded and upgraded DBs do reproduce it:
+  - Seeded DB (`node server/seed.js`, then `SELECT count(*) AS n FROM notes` and `WHERE content IS NULL`): `{"total_notes":399,"null_content":399}`.
+  - Upgraded DB (applied `001_init.sql` and `002_notes.sql`, inserted `Follow-up note`, then applied `003_notes_content.sql` and ran `SELECT id, body, content FROM notes`): `[{"id":1,"body":"Follow-up note","content":null}]`.
 - **Root cause:** `server/migrations/003_notes_content.sql:4` ran `UPDATE notes SET content = body WHERE content IS NOT NULL;`. Because line 3 just added `content` as `NULL` for every row, the update matched zero rows. `GET /api/leads/:id` reads `notes.content AS text`. Separately, `server/seed.js:35` inserted only `body`.
 - **Fix:** Left `003_notes_content.sql` untouched and added idempotent forward migration `server/migrations/004_backfill_notes_content.sql` (`UPDATE notes SET content = body WHERE content IS NULL AND body IS NOT NULL;`). Updated `server/seed.js` to populate both `body` and `content`. Preferred a new migration over editing `003` because `schema_migrations` never re-runs already-applied files.
 - **Test:** `test/regressions.test.js` — `migrations backfill notes.content from notes.body without rewriting applied migration 003`. Failed at `5f0bd3d` (`null !== 'Original note text'`); passes after. Verified idempotent on both fresh DBs and upgraded DBs with mixed pre-/post-`003` notes.
@@ -68,7 +74,10 @@ Six reported production issues, traced to their root causes at commit `5f0bd3d` 
 ## 6. Duplicate thank-you emails and duplicate leads
 
 - **Symptom:** "Some people get our thank-you message twice, and their lead shows up twice in the list."
-- **How I found it:** Sent two concurrent `POST /api/leads` requests with `Promise.all` and the same `submission_id`. Both returned `201`, inserted 2 rows, and queued 2 thank-you emails.
+- **How I found it:** In a temporary worktree of `5f0bd3d`, started `createApp()` on an in-memory DB with `createMailer(db, { delayMs: 25 })` and sent two concurrent `POST /api/leads` requests via `Promise.all` with `submission_id: "same-sub-1"`. Output:
+  ```json
+  {"responses":[{"status":201,"body":{"id":1}},{"status":201,"body":{"id":2}}],"leads_count":2,"outbox_count":2}
+  ```
 - **Root cause:** `server/migrations/001_init.sql:18` defined `submission_id TEXT` with no unique constraint, and `server/app.js:43-51` awaited `mailer.send()` *before* inserting into `leads`. Even a `SELECT`-then-insert check would race across concurrent requests or Lambda instances.
 - **Fix:**
   - Added `server/migrations/005_unique_submission_id.sql` with a partial unique index `ON leads(submission_id) WHERE submission_id IS NOT NULL`. Existing duplicate rows keep `MIN(id)` and have `submission_id` cleared on later rows instead of deleting them (preserving data and any referencing notes under `PRAGMA foreign_keys = ON`).
