@@ -23,13 +23,11 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
   }
 
   function findScopedLead(idParam, user, columns = '*') {
-    const leadId = Number(idParam);
-    if (!Number.isInteger(leadId) || leadId <= 0) return null;
     const scope = leadScope(user);
     return (
       db
         .prepare(`SELECT ${columns} FROM leads WHERE leads.id = ? AND (${scope.where})`)
-        .get(leadId, ...scope.params) ?? null
+        .get(Number(idParam), ...scope.params) ?? null
     );
   }
 
@@ -42,10 +40,7 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
   // Public enquiry form.
   app.post('/api/leads', async (req, res) => {
     const { name, email, phone, message, team, submission_id } = req.body ?? {};
-    const cleanName = typeof name === 'string' ? name.trim() : '';
-    const cleanEmail = typeof email === 'string' ? email.trim() : '';
-    const cleanMessage = typeof message === 'string' ? message.trim() : '';
-    if (!cleanName || !cleanEmail.includes('@') || !cleanMessage) {
+    if (!name?.trim() || !email?.includes('@') || !message?.trim()) {
       return res.status(400).json({ error: 'Name, a valid email and a message are required' });
     }
     const leadTeam = TEAMS.includes(team) ? team : 'sales';
@@ -60,7 +55,7 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
          VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(submission_id) WHERE submission_id IS NOT NULL DO NOTHING`,
       )
-      .run(cleanName, cleanEmail, phone ?? null, cleanMessage, leadTeam, cleanSubmissionId, clock().toISOString());
+      .run(name.trim(), email.trim(), phone ?? null, message.trim(), leadTeam, cleanSubmissionId, clock().toISOString());
 
     if (insertResult.changes === 0) {
       const existing = db
@@ -70,9 +65,9 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
     }
 
     await mailer.send({
-      to: cleanEmail,
+      to: email,
       subject: 'Thanks for your enquiry',
-      body: `Hi ${cleanName}, thanks for getting in touch. Our ${leadTeam} team will reply shortly.`,
+      body: `Hi ${name.trim()}, thanks for getting in touch. Our ${leadTeam} team will reply shortly.`,
     });
 
     res.status(201).json({ id: Number(insertResult.lastInsertRowid) });
@@ -122,7 +117,7 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
   });
 
   app.post('/api/leads/:id/notes', requireUser, (req, res) => {
-    const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    const text = req.body?.text?.trim();
     if (!text) return res.status(400).json({ error: 'Note text is required' });
     const lead = findScopedLead(req.params.id, req.user, 'leads.id');
     if (!lead) return res.status(404).json({ error: 'Lead not found' });
