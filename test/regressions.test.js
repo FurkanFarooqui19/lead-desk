@@ -225,50 +225,106 @@ test('managers can only view and annotate leads belonging to their own team', as
     body: { name: 'Accounts Lead', email: 'a@mail.example', message: 'Invoice', team: 'accounts' },
   });
 
-  // List endpoint scoping
+  // Admin: sees, reads, and annotates leads across both teams
+  const adminList = await t.request('/api/leads', { userId: 1 });
+  assert.equal(adminList.status, 200);
+  assert.deepEqual(
+    adminList.body.map((l) => l.id).sort(),
+    [salesLead.body.id, accountsLead.body.id].sort(),
+  );
+  assert.equal((await t.request(`/api/leads/${salesLead.body.id}`, { userId: 1 })).status, 200);
+  assert.equal((await t.request(`/api/leads/${accountsLead.body.id}`, { userId: 1 })).status, 200);
+  assert.equal(
+    (await t.request(`/api/leads/${salesLead.body.id}/notes`, { method: 'POST', userId: 1, body: { text: 'Admin sales note' } })).status,
+    201,
+  );
+  assert.equal(
+    (await t.request(`/api/leads/${accountsLead.body.id}/notes`, { method: 'POST', userId: 1, body: { text: 'Admin accounts note' } })).status,
+    201,
+  );
+
+  // Sales manager: allowed on sales, blocked on accounts (list, detail, notes)
   const salesList = await t.request('/api/leads', { userId: 2 });
   assert.equal(salesList.status, 200);
   assert.deepEqual(salesList.body.map((l) => l.id), [salesLead.body.id]);
+  assert.equal((await t.request(`/api/leads/${salesLead.body.id}`, { userId: 2 })).status, 200);
+  assert.equal(
+    (await t.request(`/api/leads/${salesLead.body.id}/notes`, { method: 'POST', userId: 2, body: { text: 'Sales note' } })).status,
+    201,
+  );
+  assert.equal((await t.request(`/api/leads/${accountsLead.body.id}`, { userId: 2 })).status, 404);
+  assert.equal(
+    (await t.request(`/api/leads/${accountsLead.body.id}/notes`, { method: 'POST', userId: 2, body: { text: 'Blocked' } })).status,
+    404,
+  );
 
+  // Accounts manager: allowed on accounts, blocked on sales (list, detail, notes)
   const accountsList = await t.request('/api/leads', { userId: 3 });
   assert.equal(accountsList.status, 200);
   assert.deepEqual(accountsList.body.map((l) => l.id), [accountsLead.body.id]);
-
-  // Admin still sees both
-  const adminList = await t.request('/api/leads', { userId: 1 });
-  assert.equal(adminList.body.length, 2);
-
-  // Detail & note creation scoping (prevents IDOR across teams)
-  const crossTeamDetail = await t.request(`/api/leads/${accountsLead.body.id}`, { userId: 2 });
-  assert.equal(crossTeamDetail.status, 404);
-
-  const crossTeamNote = await t.request(`/api/leads/${accountsLead.body.id}/notes`, {
-    method: 'POST',
-    userId: 2,
-    body: { text: 'Should not be allowed' },
-  });
-  assert.equal(crossTeamNote.status, 404);
+  assert.equal((await t.request(`/api/leads/${accountsLead.body.id}`, { userId: 3 })).status, 200);
+  assert.equal(
+    (await t.request(`/api/leads/${accountsLead.body.id}/notes`, { method: 'POST', userId: 3, body: { text: 'Accounts note' } })).status,
+    201,
+  );
+  assert.equal((await t.request(`/api/leads/${salesLead.body.id}`, { userId: 3 })).status, 404);
+  assert.equal(
+    (await t.request(`/api/leads/${salesLead.body.id}/notes`, { method: 'POST', userId: 3, body: { text: 'Blocked' } })).status,
+    404,
+  );
 });
 
-test('members cannot view or annotate leads assigned to other members or teams', async (ctx) => {
+test('members can only view and annotate their own or unassigned leads within their team', async (ctx) => {
   const t = await startTestServer();
   ctx.after(() => t.close());
   addUser(t.db, { id: 4, role: 'member', team: 'sales' });
   addUser(t.db, { id: 5, role: 'member', team: 'sales' });
+  addUser(t.db, { id: 6, role: 'member', team: 'accounts' });
+  addUser(t.db, { id: 7, role: 'member', team: 'accounts' });
 
-  const { lastInsertRowid: otherMemberLeadId } = t.db
-    .prepare('INSERT INTO leads (name, email, message, team, owner_id) VALUES (?, ?, ?, ?, ?)')
-    .run('Other Sales Lead', 'other@mail.example', 'Hi', 'sales', 5);
+  const insert = t.db.prepare('INSERT INTO leads (name, email, message, team, owner_id) VALUES (?, ?, ?, ?, ?)');
+  const salesOwn = Number(insert.run('Sales Own', 'so@mail.example', 'Hi', 'sales', 4).lastInsertRowid);
+  const salesUnassigned = Number(insert.run('Sales Free', 'su@mail.example', 'Hi', 'sales', null).lastInsertRowid);
+  const salesOther = Number(insert.run('Sales Other', 'sot@mail.example', 'Hi', 'sales', 5).lastInsertRowid);
+  const acctOwn = Number(insert.run('Acct Own', 'ao@mail.example', 'Hi', 'accounts', 6).lastInsertRowid);
+  const acctUnassigned = Number(insert.run('Acct Free', 'au@mail.example', 'Hi', 'accounts', null).lastInsertRowid);
+  const acctOther = Number(insert.run('Acct Other', 'aot@mail.example', 'Hi', 'accounts', 7).lastInsertRowid);
 
-  const detailRes = await t.request(`/api/leads/${otherMemberLeadId}`, { userId: 4 });
-  assert.equal(detailRes.status, 404);
+  // Sales member (4): own + unassigned sales allowed; other sales & all accounts blocked
+  const salesList = await t.request('/api/leads', { userId: 4 });
+  assert.deepEqual(salesList.body.map((l) => l.id).sort(), [salesOwn, salesUnassigned].sort());
+  for (const id of [salesOwn, salesUnassigned]) {
+    assert.equal((await t.request(`/api/leads/${id}`, { userId: 4 })).status, 200);
+    assert.equal(
+      (await t.request(`/api/leads/${id}/notes`, { method: 'POST', userId: 4, body: { text: 'OK' } })).status,
+      201,
+    );
+  }
+  for (const id of [salesOther, acctOwn, acctUnassigned, acctOther]) {
+    assert.equal((await t.request(`/api/leads/${id}`, { userId: 4 })).status, 404);
+    assert.equal(
+      (await t.request(`/api/leads/${id}/notes`, { method: 'POST', userId: 4, body: { text: 'Blocked' } })).status,
+      404,
+    );
+  }
 
-  const noteRes = await t.request(`/api/leads/${otherMemberLeadId}/notes`, {
-    method: 'POST',
-    userId: 4,
-    body: { text: 'Sneaky note' },
-  });
-  assert.equal(noteRes.status, 404);
+  // Accounts member (6): own + unassigned accounts allowed; other accounts & all sales blocked
+  const acctList = await t.request('/api/leads', { userId: 6 });
+  assert.deepEqual(acctList.body.map((l) => l.id).sort(), [acctOwn, acctUnassigned].sort());
+  for (const id of [acctOwn, acctUnassigned]) {
+    assert.equal((await t.request(`/api/leads/${id}`, { userId: 6 })).status, 200);
+    assert.equal(
+      (await t.request(`/api/leads/${id}/notes`, { method: 'POST', userId: 6, body: { text: 'OK' } })).status,
+      201,
+    );
+  }
+  for (const id of [acctOther, salesOwn, salesUnassigned, salesOther]) {
+    assert.equal((await t.request(`/api/leads/${id}`, { userId: 6 })).status, 404);
+    assert.equal(
+      (await t.request(`/api/leads/${id}/notes`, { method: 'POST', userId: 6, body: { text: 'Blocked' } })).status,
+      404,
+    );
+  }
 });
 
 // Bug 5: Migration 003 left notes.content NULL for every pre-existing note.
