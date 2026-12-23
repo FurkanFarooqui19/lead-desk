@@ -1,164 +1,93 @@
 # Lead Desk Incidents
 
-Summary of the six reported production issues, how each was reproduced and traced, its root cause, the fix applied, and the regression test backing it up.
-
-> All fixes were kept small and local. Migrations `001`–`003` were left untouched because they have already run in production.
+Six reported production issues, traced to their root causes at commit `5f0bd3d` and backed by regression tests that fail before the fix and pass after. Migrations `001`–`003` were not edited because they already ran in production.
 
 ---
 
-## 1. Late-night leads missing from the next morning's summary
+## 1. Late-night leads missing from the morning summary
 
-**Report:** "Leads that come in late at night are missing from the next morning's summary."
-
-**How I found it:**
-Reviewed `server/lib/digest.js` alongside the production note in `README.md` (AWS Lambda in `ap-south-1`). In `digestWindow()`, `end` specified an explicit `+05:30` offset, while `start` omitted the offset and relied on the runtime's local timezone.
-
-**Root cause:**
-```js
-const start = new Date(`${ymd}T00:00:00`);
-const end = new Date(`${ymd}T23:59:59.999+05:30`);
-```
-The comment assumed Lambda in Mumbai (`ap-south-1`) runs in IST, so local midnight would equal IST midnight. In reality, AWS Lambda defaults to UTC (`TZ=UTC`) regardless of region. In UTC, `${ymd}T00:00:00` evaluates to `00:00:00Z` (**05:30 IST**), silently dropping every lead received between **00:00:00 and 05:29:59 IST**.
-
-**Fix:**
-- Extracted a shared `istDayBounds(date)` helper in `server/lib/digest.js` that computes both `start` (`${ymd}T00:00:00.000+05:30`) and `end` (`${ymd}T23:59:59.999+05:30`) explicitly in IST regardless of server timezone.
-- Reused `istDayBounds()` in both `digestWindow()` and `GET /api/stats`.
-
-**Regression test (`test/regressions.test.js`):**
-- `digest includes leads received between 00:00 and 05:30 IST even when server runs in UTC` runs `digestWindow`/`runDigest` in a child Node process with `TZ=UTC` (so it reproduces even on an IST laptop).
-- Before fix: `start` was `2026-05-09T00:00:00.000Z` instead of `2026-05-08T18:30:00.000Z` (failed).
-- After fix: passes and includes the `00:00`, `02:15`, and `23:59:59.999` IST leads while excluding adjacent days.
-
----
-
-## 2. "Leads today" counter sometimes drops back to zero in production
-
-**Report:** "The Leads today counter sometimes drops back to zero on the live site. It works fine on the developer's laptop."
-
-**How I found it:**
-Read `server/app.js` and the Lambda deployment notes in `README.md`. The dashboard counter was stored in closure variables (`let leadsToday = 0; let counterDay = clock().toDateString();`) inside `createApp()`.
-
-**Root cause:**
-Two problems:
-1. **Per-instance in-memory state:** Lambda runs multiple concurrent instances and recycles idle ones. Any cold start or request routed to another instance starts with `leadsToday = 0` (or only counts leads that specific instance processed).
-2. **Local-timezone day boundary:** `clock().toDateString()` uses the server's local timezone (UTC on Lambda vs. IST locally) and only resets when a new `POST /api/leads` arrives, not when `GET /api/stats` is called after midnight.
-
-**Fix:**
-- Removed the in-memory `leadsToday` and `counterDay` variables from `server/app.js`.
-- Updated `GET /api/stats` to query SQLite directly for leads created within the current IST day using `istDayBounds(clock())`.
-- Updated `POST /api/leads` to write `created_at` using `clock().toISOString()` so writes and stats always use the same clock source (and identical UTC ISO-8601 format).
-
-**Regression tests (`test/regressions.test.js`):**
-- `stats leadsToday persists across separate app instances sharing the same database` (before fix: fresh instance returned `0` instead of `2`).
-- `stats leadsToday uses IST day boundaries even when server runs in UTC` (before fix: returned `0` instead of `1` at `02:00 IST`).
-- After fix: both pass.
-
----
-
-## 3. Leads list takes several seconds to load with a few hundred leads
-
-**Report:** "The leads list takes several seconds to load now that we have a few hundred leads."
-
-**How I found it:**
-Inspected `GET /api/leads` in `server/app.js` alongside the README note that every SQLite query is a ~10 ms network round trip in production.
-
-**Root cause:**
-Classic **N+1 query pattern**: `GET /api/leads` fetched all leads in 1 query, then looped over every row in JavaScript running up to 2 extra queries per lead (`SELECT name FROM users WHERE id = ?` and `SELECT COUNT(*) AS count FROM notes WHERE lead_id = ?`). With 400 leads, that issued up to ~801 sequential queries (~8 seconds at 10 ms/query).
-
-**Fix:**
-- Replaced the loop in `GET /api/leads` with a single SQL query using `LEFT JOIN users ON users.id = leads.owner_id` and a grouped subquery `LEFT JOIN (SELECT lead_id, COUNT(*) AS notes_count FROM notes GROUP BY lead_id) n ON n.lead_id = leads.id`, returning `COALESCE(n.notes_count, 0) AS notes_count`.
-- Added supporting indexes in `server/migrations/006_indexes.sql` (`notes(lead_id)`, `leads(created_at)`, `leads(team, owner_id)`).
-
-**Regression test (`test/regressions.test.js`):**
-- `GET /api/leads fetches leads, owner names and note counts in a constant number of queries` wraps `db.prepare` across 60 leads with owners and notes.
-- Before fix: executed **92 queries** (failed `<= 2` assertion).
-- After fix: executes **2 queries** total (1 auth lookup + 1 leads query) and returns accurate `owner_name` and `notes_count`.
-
----
-
-## 4. Sales manager can see leads belonging to the Accounts team
-
-**Report:** "A sales manager says she can see leads that belong to the Accounts team."
-
-**How I found it:**
-Read `server/lib/access.js` and checked every lead endpoint in `server/app.js`.
-
-**Root cause:**
-Two authorization gaps:
-1. In `server/lib/access.js`, `leadScope()` grouped `manager` with `admin` (`if (user.role === 'admin' || user.role === 'manager') return { where: '1 = 1', params: [] };`), ignoring the manager's team.
-2. `GET /api/leads/:id` and `POST /api/leads/:id/notes` fetched leads solely by `id` without applying `leadScope(req.user)`, allowing any authenticated user to read or annotate another team's/member's lead by ID.
-
-**Fix:**
-- Restricted `manager` in `leadScope()` to `{ where: 'leads.team = ?', params: [user.team] }`.
-- Added a small `findScopedLead(idParam, user, columns)` helper in `server/app.js` that enforces `leadScope(req.user)` on both `GET /api/leads/:id` and `POST /api/leads/:id/notes`, returning `404` when a lead is missing, invalid, or outside the user's scope (avoiding leaking whether inaccessible IDs exist).
-
-**Regression tests (`test/regressions.test.js`):**
-- `managers can only view and annotate leads belonging to their own team` (before fix: sales manager saw `[accountsId, salesId]`).
-- `members cannot view or annotate leads assigned to other members or teams` (before fix: detail endpoint returned `200` instead of `404`).
-- After fix: both pass.
-
----
-
-## 5. Notes on every lead show up empty after the latest migration
-
-**Report:** "After the latest database migration, the notes on every lead show up empty."
-
-**How I found it:**
-Inspected `server/migrations/003_notes_content.sql`, `server/seed.js`, and the migration rules in `README.md`.
-
-**Root cause:**
-`003_notes_content.sql` added the `content` column (initialized to `NULL` for existing rows) and then ran:
-```sql
-UPDATE notes SET content = body WHERE content IS NOT NULL;
-```
-The `NULL` check was inverted — because `content` was `NULL` on every existing row, the `UPDATE` matched zero rows. Since `GET /api/leads/:id` reads `notes.content AS text`, all pre-existing notes displayed empty. Additionally, `server/seed.js` still inserted only `body`, leaving freshly seeded databases with `content = NULL`.
-
-**Fix:**
-- Left `003_notes_content.sql` untouched (since migrations `001`–`003` have already been applied in production).
-- Added `server/migrations/004_backfill_notes_content.sql`:
-  ```sql
-  UPDATE notes SET content = body WHERE content IS NULL AND body IS NOT NULL;
+- **Symptom:** "Leads that come in late at night are missing from the next morning's summary."
+- **How I found it:** Checked `server/lib/digest.js` and ran `digestWindow()` with `TZ=UTC`:
+  ```bash
+  TZ=UTC node --input-type=module -e "import { digestWindow } from './server/lib/digest.js'; console.log(digestWindow(new Date('2026-05-10T09:00:00+05:30')).start.toISOString())"
   ```
-- Updated `server/seed.js` to populate both `body` and `content` on new seeded notes.
-
-**Regression test (`test/regressions.test.js`):**
-- `migrations backfill notes.content from notes.body without rewriting applied migration 003` applies `001`–`002`, inserts a note, applies `003` (simulating production), then runs the remaining migrations and checks both SQLite and `GET /api/leads/:id`.
-- Before fix: `row.content` was `null`.
-- After fix: `row.content` and API `notes[0].text` both equal `'Original note text'`.
+  Before the fix, it printed `2026-05-09T00:00:00.000Z` (`05:30 IST`) instead of `2026-05-08T18:30:00.000Z` (`00:00 IST`).
+- **Root cause:** `server/lib/digest.js:8` parsed `new Date(`${ymd}T00:00:00`)` with no timezone offset, while line 9 used `+05:30`. The README states *"the API runs on AWS Lambda in the Mumbai region (ap-south-1), so the server clock is in IST"* — **that claim is wrong**: AWS Lambda runs in UTC regardless of region. In UTC, the start boundary moved forward 5.5 hours, dropping leads received between `00:00:00` and `05:29:59 IST`.
+- **Fix:** Added a shared `istDayBounds(date)` helper in `server/lib/digest.js` with explicit `+05:30` offsets on both `start` and `end`, reused by `digestWindow()` and `GET /api/stats`. Preferred over setting `TZ=Asia/Kolkata` in Lambda config because code stays correct in any runtime or test environment.
+- **Test:** `test/regressions.test.js` — `digest includes leads received between 00:00 and 05:30 IST even when server runs in UTC`. Runs in a `TZ=UTC` child process so it reproduces even on an IST laptop. Failed at `5f0bd3d` (`2026-05-09T00:00:00.000Z !== 2026-05-08T18:30:00.000Z`); passes after.
+- **Tradeoffs / Not done:** Hardcodes IST (`+05:30`, no DST), which matches the single-region requirement. Multi-timezone support would need per-tenant timezone config and `Intl`.
 
 ---
 
-## 6. Duplicate thank-you emails and duplicate leads on double-submit
+## 2. "Leads today" counter resets to zero in production
 
-**Report:** "Some people get our thank-you message twice, and their lead shows up twice in the list."
+- **Symptom:** "The Leads today counter sometimes drops back to zero on the live site. It works fine on the developer's laptop."
+- **How I found it:** Read `server/app.js` alongside the README notes on concurrent, recyclable Lambda instances. Created two `createApp()` instances sharing one SQLite database, submitted a lead to instance A, and read `GET /api/stats` from instance B — it returned `0`.
+- **Root cause:** `server/app.js:13-14`, `53-57`, `62-64` stored `leadsToday` and `counterDay` in process memory and rolled over using `clock().toDateString()`. Memory is not shared across Lambda instances and resets on cold starts. `toDateString()` also uses server-local timezone (UTC on Lambda) and only resets when a new `POST /api/leads` arrives.
+- **Fix:** Removed the in-memory variables. `GET /api/stats` now queries SQLite directly for leads created inside `istDayBounds(clock())`, and `POST /api/leads` stamps `created_at` with `clock().toISOString()` so writes and stats share the same clock and UTC ISO format. Preferred over an external cache (Redis/DynamoDB) to avoid adding infrastructure when SQLite is already the source of truth.
+- **Test:** `test/regressions.test.js` — `stats leadsToday persists across separate app instances sharing the same database` (failed at `5f0bd3d`: `0 !== 2`) and `stats leadsToday uses IST day boundaries even when server runs in UTC` (failed at `5f0bd3d`: `0 !== 1`). Both pass after.
+- **Tradeoffs / Not done:** Runs a `COUNT(*)` query on every `/api/stats` poll (10-second interval). Fine at hundreds of rows; at large scale, verify a `leads(created_at)` index with `EXPLAIN QUERY PLAN` or maintain a daily counter table.
 
-**How I found it:**
-Checked `POST /api/leads` in `server/app.js`, `server/migrations/001_init.sql`, and `web/src/EnquiryForm.jsx`. The frontend already sends a per-submission UUID in `submission_id`, but the backend never enforced uniqueness and sent the email before inserting the lead.
+---
 
-**Root cause:**
-1. `leads.submission_id` had no `UNIQUE` constraint/index, so repeated or concurrent requests with the same `submission_id` inserted duplicate rows.
-2. `mailer.send()` ran *before* `INSERT INTO leads`, so even with a unique constraint, concurrent or retried requests would send multiple thank-you emails.
-3. The Submit button in `EnquiryForm.jsx` stayed enabled while the request was in flight, making accidental double-taps easy on slow mobile connections.
+## 3. Leads list takes several seconds to load
 
-**Fix:**
-- Added `server/migrations/005_unique_submission_id.sql` with a partial unique index `ON leads(submission_id) WHERE submission_id IS NOT NULL` (allowing multiple leads with `NULL` `submission_id`). Before creating the index, it clears `submission_id` on any later duplicate rows instead of deleting them, preserving existing data and any referencing notes.
-- Updated `POST /api/leads` to claim the submission atomically first with `INSERT ... ON CONFLICT(submission_id) WHERE submission_id IS NOT NULL DO NOTHING`:
-  - Empty/whitespace `submission_id` values are normalized to `null`.
-  - When `changes === 0`, the existing lead ID is returned with HTTP `200` (`{ id, duplicate: true }`) and **no email is sent**.
-  - Only the single winning insert calls `mailer.send()` and returns HTTP `201`.
-  - Also trimmed `email` consistently before both email sending and DB insertion, and guarded `name`/`email`/`message`/`text` against non-string payloads.
-- Updated `web/src/EnquiryForm.jsx` to disable the Send button while a submission is in flight (keeping the same `submissionId` if a request fails so a retry remains idempotent).
+- **Symptom:** "The leads list takes several seconds to load now that we have a few hundred leads."
+- **How I found it:** Read `GET /api/leads` in `server/app.js` and counted `db.prepare()` calls against 60 seeded leads. With ~10 ms per hosted SQLite query, 800+ sequential queries take ~8 seconds.
+- **Root cause:** `server/app.js:72-76` ran an N+1 loop: 1 query for leads, then per lead up to 1 query for `users.name` and 1 query for `COUNT(*) FROM notes`.
+- **Fix:** Replaced the loop with one SQL query using `LEFT JOIN users ON users.id = leads.owner_id` and a grouped subquery `LEFT JOIN (SELECT lead_id, COUNT(*) AS notes_count FROM notes GROUP BY lead_id) n ON n.lead_id = leads.id`. Added `server/migrations/006_notes_lead_index.sql` (`idx_notes_lead_id`) after verifying with `EXPLAIN QUERY PLAN` that SQLite uses it as a covering index for `GROUP BY lead_id` and to seek `notes WHERE lead_id = ?` on detail views. Speculative `leads(created_at)` and `leads(team, owner_id)` indexes were removed (`idx_leads_team_owner` ignored `owner_id` and did not avoid sorting). Preferred one SQL query over parallelizing per-lead queries because query count is the real bottleneck.
+- **Test:** `test/regressions.test.js` — `GET /api/leads fetches leads, owner names and note counts in a constant number of queries`. Asserts on query count (`<= 2`, including auth), not wall-clock time. Failed at `5f0bd3d` (`got 92`); passes after (`2`).
+- **Tradeoffs / Not done:** No pagination yet, and the list query still selects `leads.*` (including `message`, which the table doesn't render).
 
-*(Tradeoff note: claiming before emailing strictly prevents duplicate thank-you emails under concurrency across Lambda instances. If an external email provider later fails transiently, the next step would be an async outbox/retry worker rather than reverting to send-before-insert.)*
+---
 
-**Regression tests (`test/regressions.test.js`):**
-- `concurrent duplicate submission_id creates only one lead and sends only one thank-you email` fires two concurrent requests plus a retry (before fix: returned `[201, 201]`, inserted 2 leads, and queued 2 emails).
-- `unique submission_id migration preserves existing duplicate rows and referencing notes` (before fix: duplicate `submission_id` remained).
-- `multiple leads without submission_id are still allowed`.
-- After fix: all pass.
+## 4. Sales manager can see Accounts leads
+
+- **Symptom:** "A sales manager says she can see leads that belong to the Accounts team."
+- **How I found it:** Inspected `server/lib/access.js` and every lead endpoint in `server/app.js`. Calling `GET /api/leads` as a sales manager returned Accounts leads; calling `GET /api/leads/:id` and `POST /api/leads/:id/notes` directly bypassed scoping for every role.
+- **Root cause:**
+  1. `server/lib/access.js:6` returned `{ where: '1 = 1', params: [] }` for both `admin` and `manager`.
+  2. `server/app.js:82` (`GET /api/leads/:id`) and `:99` (`POST /api/leads/:id/notes`) looked up leads only by `id` without applying `leadScope(req.user)`.
+- **Fix:** Restricted `manager` in `leadScope()` to `leads.team = ?`. Added `findScopedLead()` in `server/app.js` and used it on both `:id` routes, returning `404` for missing or out-of-scope leads so callers cannot probe whether an ID exists in another team (preferred over `403` to avoid ID enumeration).
+- **Test:** `test/regressions.test.js` — `managers can only view and annotate leads belonging to their own team` and `members can only view and annotate their own or unassigned leads within their team`. Covers admin, both managers, and both members (positive and negative) across list, detail, and notes. Failed at `5f0bd3d` (manager list `[2, 1]` vs `[1]`; member detail `200` vs `404`); passes after.
+- **Tradeoffs / Not done:** Authorization is applied per route rather than through a repository wrapper; future routes must remember to call `findScopedLead()` or `leadScope()`.
+
+---
+
+## 5. Notes show up empty after migration 003
+
+- **Symptom:** "After the latest database migration, the notes on every lead show up empty."
+- **How I found it:** Simulated production by applying `001`–`002`, inserting a note, applying `003_notes_content.sql`, and reading `notes.content` from SQLite (`null`). Also checked `npm run seed` on a fresh DB and found seeded notes had `content = NULL`.
+- **Root cause:** `server/migrations/003_notes_content.sql:4` ran `UPDATE notes SET content = body WHERE content IS NOT NULL;`. Because line 3 just added `content` as `NULL` for every row, the update matched zero rows. `GET /api/leads/:id` reads `notes.content AS text`. Separately, `server/seed.js:35` inserted only `body`.
+- **Fix:** Left `003_notes_content.sql` untouched and added idempotent forward migration `server/migrations/004_backfill_notes_content.sql` (`UPDATE notes SET content = body WHERE content IS NULL AND body IS NOT NULL;`). Updated `server/seed.js` to populate both `body` and `content`. Preferred a new migration over editing `003` because `schema_migrations` never re-runs already-applied files.
+- **Test:** `test/regressions.test.js` — `migrations backfill notes.content from notes.body without rewriting applied migration 003`. Failed at `5f0bd3d` (`null !== 'Original note text'`); passes after. Verified idempotent on both fresh DBs and upgraded DBs with mixed pre-/post-`003` notes.
+- **Tradeoffs / Not done:** Legacy `body` column is kept as planned; dropping it requires a future migration once nothing writes or reads it.
+
+---
+
+## 6. Duplicate thank-you emails and duplicate leads
+
+- **Symptom:** "Some people get our thank-you message twice, and their lead shows up twice in the list."
+- **How I found it:** Sent two concurrent `POST /api/leads` requests with `Promise.all` and the same `submission_id`. Both returned `201`, inserted 2 rows, and queued 2 thank-you emails.
+- **Root cause:** `server/migrations/001_init.sql:18` defined `submission_id TEXT` with no unique constraint, and `server/app.js:43-51` awaited `mailer.send()` *before* inserting into `leads`. Even a `SELECT`-then-insert check would race across concurrent requests or Lambda instances.
+- **Fix:**
+  - Added `server/migrations/005_unique_submission_id.sql` with a partial unique index `ON leads(submission_id) WHERE submission_id IS NOT NULL`. Existing duplicate rows keep `MIN(id)` and have `submission_id` cleared on later rows instead of deleting them (preserving data and any referencing notes under `PRAGMA foreign_keys = ON`).
+  - Changed `POST /api/leads` to claim atomically first with `INSERT ... ON CONFLICT(submission_id) WHERE submission_id IS NOT NULL DO NOTHING` (normalizing empty/whitespace `submission_id` to `null`). If `changes === 0`, it returns `200 { id, duplicate: true }` and sends no email; only the winning insert calls `mailer.send()` and returns `201 { id }`.
+  - Disabled the submit button in `web/src/EnquiryForm.jsx` while a request is in flight. The form already generates one `submission_id` per form load (`useState(() => crypto.randomUUID())`) and rotates it only on success.
+- **Test:** `test/regressions.test.js` — `concurrent duplicate submission_id creates only one lead and sends only one thank-you email` (uses `Promise.all` plus sequential retry; failed at `5f0bd3d`: `[201, 201]` vs `[200, 201]`), `unique submission_id migration preserves existing duplicate rows and referencing notes` (failed at `5f0bd3d`: second row kept `'dup-sub'`), and `multiple leads without submission_id are still allowed`. All pass after.
+- **Tradeoffs / Not done:** **At-most-once welcome email:** if `mailer.send()` throws after the row is claimed, the lead stays saved and retries return `200 { id, duplicate: true }` without resending the email. We deliberately do not delete the row on failure (a provider timeout can still deliver email) or send before insert (which causes duplicates). With more time, use a transactional outbox table so the lead and email job commit together and a worker retries sending.
 
 ---
 
 ## Tooling note
 
-On Node.js 24 on Windows, `npm test` (`node --test test/`) failed with `MODULE_NOT_FOUND` on the directory path. Updated `package.json` to `"test": "node --test test/*.test.js"` so `npm test` runs cleanly across Node 22.13+/24 and platforms.
+Updated `package.json` from `"test": "node --test test/"` to `"test": "node --test test/*.test.js"` because Node 24 on Windows threw `MODULE_NOT_FOUND` on the trailing-slash directory path.
+
+## Known limitations
+
+- **`x-user-id` is not real authentication:** callers can impersonate any user by changing the header.
+- **`POST /api/internal/digest` is unauthenticated:** any network caller can trigger the daily summary email (should require a secret/IAM auth and ideally be idempotent per date).
+- **`GET /api/stats` is global and unauthenticated:** returns the combined lead count across both Sales and Accounts to anyone.
+- **No rate limiting or CAPTCHA** on the public `POST /api/leads` endpoint.
+- **No pagination** on `GET /api/leads`.
+- **At-most-once welcome email** on `POST /api/leads` (see Bug 6 tradeoff above).
